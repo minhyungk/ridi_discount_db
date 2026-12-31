@@ -1,6 +1,7 @@
+import { unstable_cache } from "next/cache";
 import { getDb } from "@/lib/db";
 import { books } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { format, isAfter, differenceInDays } from "date-fns";
 import { notFound } from "next/navigation";
 import Link from "next/link";
@@ -10,7 +11,7 @@ export const dynamic = "force-dynamic";
 
 const BLUE = "#1e9eff";
 
-async function getBookDetail(book_id: string) {
+const getBookDetail = unstable_cache(async (book_id: string) => {
   const db = getDb();
   const book = await db.query.books.findFirst({
     where: eq(books.book_id, book_id),
@@ -29,18 +30,19 @@ async function getBookDetail(book_id: string) {
   let seriesBooks: SeriesBookLike[] = [book];
   if (book.series_id != null) {
     const siblings = await db.query.books.findMany({
-      where: eq(books.series_id, book.series_id),
+      columns: { book_id: true, full_price: true, set_type: true, set_total: true },
+      where: and(eq(books.series_id, book.series_id), ne(books.book_id, book_id)),
       with: {
         histories: {
           orderBy: (h, { asc }) => [asc(h.scraped_at)],
         },
       },
     });
-    if (siblings.length > 0) seriesBooks = siblings;
+    seriesBooks = [book, ...siblings];
   }
 
   return { book, seriesBooks };
-}
+}, ["book-detail-v1"], { revalidate: 900 });
 
 type SeriesBookLike = {
   book_id: string;

@@ -1,3 +1,4 @@
+import { unstable_cache } from "next/cache";
 import { getDb } from "@/lib/db";
 import { books, bookCategories, categories } from "@/db/schema";
 import { and, desc, eq, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
@@ -69,29 +70,48 @@ function buildBookFilter(filters: Filters): SQL | undefined {
   return and(...conds);
 }
 
-async function getBooks(query: string, filters: Filters) {
-  const db = getDb();
-  const filterWhere = buildBookFilter(filters);
-
-  if (!query) {
-    const activeWhere = filterWhere
-      ? and(filterWhere, isNotNull(books.list_order))
-      : isNotNull(books.list_order);
-
-    return db.query.books.findMany({
-      where: activeWhere,
-      with: {
-        histories: {
-          orderBy: (h, { desc }) => [desc(h.scraped_at)],
-          limit: 1,
-        },
+// One compact snapshot shared by pagination, sorting and category filters.
+// A new URL must not trigger another full database export.
+const listColumns = {
+  book_id: true, title: true, full_price: true, set_price: true,
+  all_time_low: true, discount_pct: true, list_order: true, comic: true,
+} as const;
+const historyColumns = { start_date: true, end_date: true } as const;
+const getActiveBooks = unstable_cache(async () => {
+  return getDb().query.books.findMany({
+    columns: listColumns,
+    where: isNotNull(books.list_order),
+    with: {
+      histories: {
+        columns: historyColumns,
+        orderBy: (h, { desc }) => [desc(h.scraped_at)], limit: 1,
       },
-      orderBy: [
-        sql`${books.list_order} ASC NULLS LAST`,
-        desc(books.discount_pct),
-      ],
+      categories: {
+        columns: { category_id: true },
+        with: { category: { columns: { name: true } } },
+      },
+    },
+    orderBy: [sql`${books.list_order} ASC NULLS LAST`, desc(books.discount_pct)],
+  });
+}, ["active-book-snapshot-v1"], { revalidate: 900 });
+
+async function getBooks(query: string, filters: Filters) {
+  if (!query) {
+    const snapshot = await getActiveBooks();
+    return snapshot.filter(book => {
+      if (filters.type === "comic" && book.comic !== true) return false;
+      if (filters.type === "novel" && book.comic !== false) return false;
+      return !filters.cats.length || book.categories.some(
+        c => filters.cats.includes(c.category.name),
+      );
     });
   }
+  return getSearchBooks(query, filters);
+}
+
+const getSearchBooks = unstable_cache(async (query: string, filters: Filters) => {
+  const db = getDb();
+  const filterWhere = buildBookFilter(filters);
 
   // 퍼지 검색: pg_trgm으로 제목/카테고리명 모두 매칭, similarity 내림차순
   // (DISTINCT로 중복 제거, ILIKE는 짧은 쿼리(<3자) trgm 약화 대비 fallback)
@@ -134,11 +154,13 @@ async function getBooks(query: string, filters: Filters) {
 
   const ids = rankedRows.map((r) => r.book_id);
   const matched = await db.query.books.findMany({
+    columns: listColumns,
     where: filterWhere
       ? and(filterWhere, inArray(books.book_id, ids))
       : inArray(books.book_id, ids),
     with: {
       histories: {
+        columns: historyColumns,
         orderBy: (h, { desc }) => [desc(h.scraped_at)],
         limit: 1,
       },
@@ -149,9 +171,9 @@ async function getBooks(query: string, filters: Filters) {
   const order = new Map(ids.map((id, i) => [id, i]));
   matched.sort((a, b) => (order.get(a.book_id) ?? 1e9) - (order.get(b.book_id) ?? 1e9));
   return matched;
-}
+}, ["book-search-v1"], { revalidate: 900 });
 
-async function getTopCategories(limit = 10) {
+const getTopCategories = unstable_cache(async (limit = 10) => {
   const db = getDb();
   // 활성 할인중 책의 카테고리 빈도 상위 N개. 최상위(parent_id=0) 카테고리 제외 — 만화/라노벨 토글이 이미 커버.
   const rows = await db.execute<{ name: string; count: number }>(sql`
@@ -167,7 +189,7 @@ async function getTopCategories(limit = 10) {
     LIMIT ${limit}
   `);
   return (rows as { name: string; count: number }[]).map((r) => ({ name: r.name, count: r.count }));
-}
+}, ["top-categories-v1"], { revalidate: 900 });
 
 type BookWithStatus = {
   book_id: string;
@@ -202,7 +224,7 @@ export default async function HomePage({
   const pageParam = Math.max(1, parseInt(p ?? "1", 10) || 1);
   const filters: Filters = {
     type: type === "comic" || type === "novel" ? type : null,
-    cats: Array.isArray(cat) ? cat : cat ? [cat] : [],
+    cats: [...new Set(Array.isArray(cat) ? cat : cat ? [cat] : [])].sort(),
   };
   const activeTag: Tag =
     tag === "ending" || tag === "new" || tag === "popular" ? tag : null;

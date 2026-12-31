@@ -1,3 +1,4 @@
+import { unstable_cache } from "next/cache";
 import { getDb } from "@/lib/db";
 import { priceHistory } from "@/db/schema";
 import { and, asc, gte, lt } from "drizzle-orm";
@@ -17,16 +18,17 @@ type BookEnd = {
   discount_pct: number | null;
 };
 
-async function getMonthHistories(year: number, month: number) {
+const getMonthHistories = unstable_cache(async (year: number, month: number) => {
   const db = getDb();
   const monthStart = new Date(year, month - 1, 1);
   const monthEnd = new Date(year, month, 1);
   return db.query.priceHistory.findMany({
+    columns: { book_id: true, end_date: true },
     where: and(gte(priceHistory.end_date, monthStart), lt(priceHistory.end_date, monthEnd)),
-    with: { book: true },
+    with: { book: { columns: { title: true, discount_pct: true } } },
     orderBy: [asc(priceHistory.end_date)],
   });
-}
+}, ["calendar-month-v1"], { revalidate: 900 });
 
 export default async function CalendarPage({
   searchParams,
