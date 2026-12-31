@@ -7,6 +7,9 @@ import psycopg2
 from datetime import datetime
 import os
 import traceback
+from html.parser import HTMLParser
+from email.utils import parsedate_to_datetime
+from datetime import timezone
 from dotenv import load_dotenv
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -76,6 +79,83 @@ db_config = {
     'sslmode': os.getenv('DB_SSLMODE', 'disable'),  # Neon: require, local docker: disable
 }
 
+class ScrapeBlocked(RuntimeError):
+    pass
+
+
+class NextDataParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.active = False
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'script' and dict(attrs).get('id') == '__NEXT_DATA__':
+            self.active = True
+
+    def handle_data(self, data):
+        if self.active:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == 'script':
+            self.active = False
+
+
+class PriceHTMLParser(HTMLParser):
+    """Collect server-rendered price rows without depending on CSS classes."""
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+        self.purchase = None
+        self.period = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'div':
+            self.stack.append([dict(attrs), []])
+
+    def handle_data(self, text):
+        for _, parts in self.stack:
+            parts.append(text)
+
+    def handle_endtag(self, tag):
+        if tag != 'div' or not self.stack:
+            return
+        attrs, parts = self.stack.pop()
+        text = ' '.join(' '.join(parts).split())
+        if self.purchase is None and text.startswith('소장 ') and '판매가' in text:
+            self.purchase = text
+        if attrs.get('data-behavior') == 'price-period':
+            self.period = (attrs, text)
+
+    def price(self):
+        text = self.purchase
+        if not text:
+            raise ValueError('purchase price table missing from HTML')
+        rows = []
+        for label in ('전자책 단권 정가', '전자책 세트 정가', '전자책 정가', '판매가'):
+            match = re.search(re.escape(label) + r'\s*(?:(\d+)%[↓]?\s*)?([\d,]+)원', text)
+            if match:
+                rows.append({'priceType': label, 'price': int(match[2].replace(',', '')),
+                             'discountRate': int(match[1] or 0)})
+        if not any(row['priceType'] == '판매가' for row in rows):
+            raise ValueError('sale price missing from purchase table')
+        period = {}
+        if self.period:
+            attrs, label = self.period
+            end = datetime.strptime(attrs['data-behavior-price-period-end'], '%Y-%m-%d %H:%M:%S')
+            period['endDate'] = end.isoformat() + '+09:00'
+            start = re.search(r'혜택 기간\s*:\s*(?:(\d{4})\.)?(\d{1,2})\.(\d{1,2})\([^)]*\)\s*(\d{1,2}):(\d{2})\s*~', label)
+            if not start:
+                raise ValueError('unrecognized discount period start')
+            year = int(start[1]) if start[1] else end.year
+            beginning = datetime(year, int(start[2]), int(start[3]), int(start[4]), int(start[5]))
+            if not start[1] and beginning > end:
+                beginning = beginning.replace(year=year - 1)
+            period['startDate'] = beginning.isoformat() + '+09:00'
+        return {'normal': {'purchase': rows}, 'discountEventPeriod': period}
+
+
 class RidiScraper:
     PAGE_SIZE = 200  # Ridibooks API 최대
     DETAIL_SLEEP = 2.5  # 상세 페이지 요청 간격 (CF 레이트리밋 회피)
@@ -90,6 +170,7 @@ class RidiScraper:
         self.list_api_base = "https://api.ridibooks.com/v2/selections/?section_id="
         self.detail_base_url = "https://ridibooks.com/books/"
         self.db_config = db_config
+        self.parse_failures = 0
         # curl_cffi 세션 — Chrome TLS 지문 + 쿠키 유지 (__cf_bm 재사용)
         self.session = http.Session(impersonate="chrome")
 
@@ -203,42 +284,66 @@ class RidiScraper:
             print(f"[series] backfilled {len(rows)} books")
 
     def fetch_detail_html(self, book_id, max_retries=3):
-        """상세 페이지 HTML을 curl_cffi(chrome 지문) + 지수 백오프 재시도로 가져옴."""
+        """Retry transient failures; stop the run when access remains limited."""
         url = f"{self.detail_base_url}{book_id}"
         for attempt in range(max_retries):
+            wait = 10 * 2 ** attempt
             try:
                 r = self.session.get(url, timeout=20)
+            except Exception as exc:
+                if attempt == max_retries - 1:
+                    print(f"  [FAIL] {book_id} request failed: {exc}")
+                    return None
+            else:
                 if r.status_code == 200:
+                    if 'cf-chl-' in r.text or '<title>Just a moment...</title>' in r.text:
+                        raise ScrapeBlocked(f"{book_id}: challenge page returned; stopping run")
                     return r.text
-                if r.status_code in (403, 429, 500, 502, 503, 504):
-                    wait = 2 ** attempt * 10  # 10s, 20s, 40s
-                    print(f"  [WARN] {book_id} HTTP {r.status_code}, retry in {wait}s")
-                    time.sleep(wait)
-                    continue
-                print(f"  [SKIP] {book_id} HTTP {r.status_code}")
-                return None
-            except Exception as e:
-                print(f"  [WARN] {book_id} request failed: {e}")
-                time.sleep(2 ** attempt * 5)
-        print(f"  [FAIL] {book_id} exhausted retries")
+                if r.status_code == 403:
+                    raise ScrapeBlocked(f"{book_id}: HTTP 403; stopping run")
+                if r.status_code not in (429, 500, 502, 503, 504):
+                    print(f"  [SKIP] {book_id} HTTP {r.status_code}")
+                    return None
+                if attempt == max_retries - 1:
+                    if r.status_code == 429:
+                        raise ScrapeBlocked(f"{book_id}: repeated HTTP 429; resume later")
+                    print(f"  [FAIL] {book_id} HTTP {r.status_code}, exhausted attempts")
+                    return None
+                retry_after = r.headers.get('Retry-After')
+                if retry_after:
+                    try:
+                        wait = max(wait, float(retry_after))
+                    except ValueError:
+                        try:
+                            wait = max(wait, (parsedate_to_datetime(retry_after) - datetime.now(timezone.utc)).total_seconds())
+                        except (ValueError, TypeError, OverflowError):
+                            pass
+                if wait > 300:
+                    raise ScrapeBlocked(f"{book_id}: server requests {wait:.0f}s cooldown; resume later")
+                print(f"  [WARN] {book_id} HTTP {r.status_code}, retry in {wait:.0f}s")
+            time.sleep(wait)
         return None
 
     def _find_header_price(self, html):
-        """상세 페이지 __NEXT_DATA__ JSON에서 헤더 셀의 price 객체를 찾음.
-        cells 순서는 페이지마다 다를 수 있어 인덱스 대신 키로 탐색."""
-        m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.DOTALL)
-        if not m:
-            return None
-        data = json.loads(m.group(1))
-        try:
-            cells = data['props']['pageProps']['sectionProps']['gridQuery']['riGrid']['grid']['cells']
-        except (KeyError, TypeError):
-            return None
-        for cell in cells:
-            header = cell.get('cell__BookDetailHomeHeader')
-            if header:
-                return header.get('price')
-        return None
+        parser = NextDataParser()
+        parser.feed(html)
+        if not parser.parts:
+            rendered = PriceHTMLParser()
+            rendered.feed(html)
+            return rendered.price()
+        data = json.loads(''.join(parser.parts))
+        # Find the known header type irrespective of its nesting path.
+        pending = [data]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, dict):
+                header = node.get('cell__BookDetailHomeHeader')
+                if isinstance(header, dict) and isinstance(header.get('price'), dict):
+                    return header['price']
+                pending.extend(node.values())
+            elif isinstance(node, list):
+                pending.extend(node)
+        raise ValueError('book header price missing from __NEXT_DATA__ (schema changed or unavailable)')
 
     def extract_detail(self, book_id):
         html = self.fetch_detail_html(book_id)
@@ -259,14 +364,24 @@ class RidiScraper:
                 print(f"  [SKIP] {book_id} set_price=0 (not for sale / unavailable)")
                 return None
 
-            discount_pct = int((rows.get('전자책 세트 정가') or {}).get('discountRate') or 0)
+            # 세트 정가 행이 없는 세트는 전자책 정가 행의 할인율을 사용
+            list_row = rows.get('전자책 세트 정가') or rows.get('전자책 정가') or {}
+            discount_pct = int(list_row.get('discountRate') or 0)
 
+            if not 0 <= discount_pct < 100:
+                raise ValueError("invalid discount rate")
             full_price = (
                 round(set_price / (1 - discount_pct / 100))
                 if discount_pct > 0
                 else set_price
             )
 
+            original_row = rows.get("전자책 단권 정가")
+            if original_row:
+                full_price = int(original_row["price"])
+            if full_price < set_price:
+                raise ValueError("original price below sale price")
+            self.parse_failures = 0
             return {
                 "start_date": period.get('startDate'),
                 "end_date": period.get('endDate'),
@@ -276,7 +391,9 @@ class RidiScraper:
             }
         except Exception as e:
             print(f"  [ERR] Detail parse failed for {book_id}: {e}")
-            traceback.print_exc()
+            self.parse_failures += 1
+            if self.parse_failures >= 5:
+                raise ScrapeBlocked("five consecutive detail parse failures; inspect response schema") from e
             return None
 
     def extract_metadata(self, book_data):
@@ -493,13 +610,15 @@ class RidiScraper:
             r = self.session.get(url, timeout=20)
             if r.status_code != 200:
                 print(f"  [list] offset={offset} HTTP {r.status_code}, aborting")
-                break
+                raise RuntimeError(f"incomplete section {section_id}: HTTP {r.status_code}")
             try:
-                batch = r.json().get('data', {}).get('items', [])
+                batch = r.json()['data']['items']
+                if not isinstance(batch, list):
+                    raise ValueError('items is not a list')
             except Exception:
                 snippet = (r.text or '')[:200].replace('\n', ' ')
                 print(f"  [list] offset={offset} non-JSON response: {snippet}")
-                break
+                raise RuntimeError(f"incomplete section {section_id}: invalid response")
             if not batch:
                 break
             items.extend(batch)
@@ -549,11 +668,11 @@ class RidiScraper:
             if not saved_ids or len(saved_ids) < len(items) * self.MIN_SAVE_RATIO:
                 raise RuntimeError(f"only {len(saved_ids)}/{len(items)} books saved")
 
-            # 이번 세일 리스트에 없는 책(세일 종료된 옛 책)은 NULL로 내림 —
+            # 완전히 수집한 목록에 없는 책만 NULL로 내림 (상세 실패 책은 유지) —
             # 검색 시 인기순 뒤쪽에 나오지만 히스토리 조회는 정상 작동
             cur.execute(
                 "UPDATE books SET list_order = NULL WHERE list_order IS NOT NULL AND NOT (book_id = ANY(%s))",
-                (saved_ids,),
+                ([item["book"]["book_id"] for item in items],),
             )
             conn.commit()
             print(f"\n[RidiDB] Done — {len(saved_ids)}/{len(items)} books saved")
