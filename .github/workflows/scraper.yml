@@ -8,7 +8,7 @@ on:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 240  # 3,200 books need >133 min for request spacing alone
     steps:
       - uses: actions/checkout@v4
 
@@ -28,4 +28,6 @@ jobs:
           DB_HOST: ${{ secrets.DB_HOST }}
           DB_PORT: ${{ secrets.DB_PORT }}
           DB_SSLMODE: require
-        run: python scraper.py
+          CACHE_REVALIDATE_URL: ${{ secrets.CACHE_REVALIDATE_URL }}
+          REVALIDATE_SECRET: ${{ secrets.REVALIDATE_SECRET }}
+        run: python -u scraper.py

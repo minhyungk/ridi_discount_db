@@ -1,4 +1,4 @@
-import { unstable_cache } from "next/cache";
+import { catalogCache } from "@/lib/catalog-cache";
 import { getDb } from "@/lib/db";
 import { books } from "@/db/schema";
 import { and, eq, ne } from "drizzle-orm";
@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
 
 const BLUE = "#1e9eff";
 
-const getBookDetail = unstable_cache(async (book_id: string) => {
+const getBookDetail = catalogCache(async (book_id: string) => {
   const db = getDb();
   const book = await db.query.books.findFirst({
     where: eq(books.book_id, book_id),
@@ -42,7 +42,7 @@ const getBookDetail = unstable_cache(async (book_id: string) => {
   }
 
   return { book, seriesBooks };
-}, ["book-detail-v1"], { revalidate: 900 });
+}, "book-detail-v1");
 
 type SeriesBookLike = {
   book_id: string;

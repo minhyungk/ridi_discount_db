@@ -12,7 +12,7 @@ from email.utils import parsedate_to_datetime
 from datetime import timezone
 from dotenv import load_dotenv
 
-sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+sys.stdout.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
 
 load_dotenv()
 
@@ -175,7 +175,11 @@ class RidiScraper:
         self.session = http.Session(impersonate="chrome")
 
     def get_db_connection(self):
-        return psycopg2.connect(**self.db_config)
+        return psycopg2.connect(
+            **self.db_config, connect_timeout=15,
+            options='-c statement_timeout=120000 -c lock_timeout=15000',
+            application_name='ridi-scraper',
+        )
 
     def init_db(self, cur):
         """테이블 구조를 Next.js/Prisma와 동일하게 맞춤"""
@@ -629,6 +633,30 @@ class RidiScraper:
             time.sleep(0.5)
         return items
 
+    def invalidate_site_cache(self):
+        url = os.getenv('CACHE_REVALIDATE_URL')
+        secret = os.getenv('REVALIDATE_SECRET')
+        if not url or not secret:
+            raise RuntimeError('DB saved, but CACHE_REVALIDATE_URL / REVALIDATE_SECRET missing')
+        if not url.startswith('https://'):
+            raise RuntimeError('CACHE_REVALIDATE_URL must use HTTPS')
+        for attempt in range(3):
+            try:
+                response = self.session.post(
+                    url, headers={'Authorization': f'Bearer {secret}'},
+                    timeout=20, allow_redirects=False,
+                )
+                if response.status_code == 200 and response.json().get('revalidated') is True:
+                    print('[cache] Site cache invalidated')
+                    return
+                if response.status_code in (401, 403):
+                    break
+            except Exception:
+                pass  # Never log request headers or credentials.
+            if attempt < 2:
+                time.sleep(5 * (attempt + 1))
+        raise RuntimeError('DB saved, but site cache invalidation failed; retry invalidation only')
+
     def run(self):
         conn = self.get_db_connection()
         cur = conn.cursor()
@@ -648,16 +676,19 @@ class RidiScraper:
                 b_id = book_data['book_id']
                 title = book_data['title']
 
+                print(f"  [{datetime.now().isoformat(timespec='seconds')}] [{i}/{len(items)}] FETCH {b_id}")
                 price_details = self.extract_detail(b_id)
                 if price_details:
                     metadata = self.extract_metadata(book_data)
                     details = {**price_details, **metadata}
-                    print(f"  [{i}/{len(items)}]", end=" ")
+                    print(f"  [{i}/{len(items)}] SAVE {b_id}")
                     self._upsert(cur, b_id, title, details, i - 1)
                     saved_ids.append(b_id)
 
                 if i % 50 == 0:
+                    print(f"  [DB] committing through item {i}")
                     conn.commit()
+                    print(f"  [DB] commit complete ({len(saved_ids)} saved)")
 
                 time.sleep(self.DETAIL_SLEEP)
 
@@ -675,6 +706,7 @@ class RidiScraper:
                 ([item["book"]["book_id"] for item in items],),
             )
             conn.commit()
+            self.invalidate_site_cache()
             print(f"\n[RidiDB] Done — {len(saved_ids)}/{len(items)} books saved")
         except Exception as e:
             conn.rollback()

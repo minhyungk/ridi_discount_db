@@ -1,4 +1,4 @@
-import { unstable_cache } from "next/cache";
+import { catalogCache } from "@/lib/catalog-cache";
 import { getDb } from "@/lib/db";
 import { books, bookCategories, categories } from "@/db/schema";
 import { and, desc, eq, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
@@ -77,7 +77,7 @@ const listColumns = {
   all_time_low: true, discount_pct: true, list_order: true, comic: true,
 } as const;
 const historyColumns = { start_date: true, end_date: true } as const;
-const getActiveBooks = unstable_cache(async () => {
+const getActiveBooks = catalogCache(async () => {
   return getDb().query.books.findMany({
     columns: listColumns,
     where: isNotNull(books.list_order),
@@ -93,7 +93,7 @@ const getActiveBooks = unstable_cache(async () => {
     },
     orderBy: [sql`${books.list_order} ASC NULLS LAST`, desc(books.discount_pct)],
   });
-}, ["active-book-snapshot-v1"], { revalidate: 900 });
+}, "active-book-snapshot-v1");
 
 async function getBooks(query: string, filters: Filters) {
   if (!query) {
@@ -109,7 +109,7 @@ async function getBooks(query: string, filters: Filters) {
   return getSearchBooks(query, filters);
 }
 
-const getSearchBooks = unstable_cache(async (query: string, filters: Filters) => {
+const getSearchBooks = catalogCache(async (query: string, filters: Filters) => {
   const db = getDb();
   const filterWhere = buildBookFilter(filters);
 
@@ -171,9 +171,9 @@ const getSearchBooks = unstable_cache(async (query: string, filters: Filters) =>
   const order = new Map(ids.map((id, i) => [id, i]));
   matched.sort((a, b) => (order.get(a.book_id) ?? 1e9) - (order.get(b.book_id) ?? 1e9));
   return matched;
-}, ["book-search-v1"], { revalidate: 900 });
+}, "book-search-v1");
 
-const getTopCategories = unstable_cache(async (limit = 10) => {
+const getTopCategories = catalogCache(async (limit = 10) => {
   const db = getDb();
   // 활성 할인중 책의 카테고리 빈도 상위 N개. 최상위(parent_id=0) 카테고리 제외 — 만화/라노벨 토글이 이미 커버.
   const rows = await db.execute<{ name: string; count: number }>(sql`
@@ -189,7 +189,7 @@ const getTopCategories = unstable_cache(async (limit = 10) => {
     LIMIT ${limit}
   `);
   return (rows as { name: string; count: number }[]).map((r) => ({ name: r.name, count: r.count }));
-}, ["top-categories-v1"], { revalidate: 900 });
+}, "top-categories-v1");
 
 type BookWithStatus = {
   book_id: string;

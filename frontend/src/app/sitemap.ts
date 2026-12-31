@@ -1,4 +1,4 @@
-import { unstable_cache } from "next/cache";
+import { catalogCache } from "@/lib/catalog-cache";
 import type { MetadataRoute } from "next";
 import { getDb } from "@/lib/db";
 import { books } from "@/db/schema";
@@ -6,10 +6,10 @@ import { desc } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
 
-const getSitemapRows = unstable_cache(async () => getDb()
+const getSitemapRows = catalogCache(async () => getDb()
   .select({ book_id: books.book_id, updated_at: books.updated_at })
   .from(books).orderBy(desc(books.updated_at)),
-  ["sitemap-rows-v1"], { revalidate: 3600 });
+  "sitemap-rows-v1");
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const base = process.env.NEXT_PUBLIC_SITE_URL ?? "http://localhost:3000";
